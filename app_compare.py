@@ -11,6 +11,7 @@ from sklearn.linear_model import BayesianRidge, Lasso, Ridge
 from sklearn.preprocessing import StandardScaler
 import streamlit as st
 
+# 日本語フォント対応設定
 try:
   import japanize_matplotlib
 except ImportError:
@@ -20,6 +21,7 @@ except ImportError:
       "Noto Sans CJK JP",
       "DejaVu Sans",
   ]
+plt.rcParams["axes.unicode_minus"] = False
 
 # ==============================================================================
 # ★ ここに Google Apps Script (GAS) のウェブアプリURLを貼り付けてください
@@ -34,6 +36,8 @@ except Exception:
 
 SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1f_Xd7KpQ2od3_kw7aUM8jH12ZD8E_doww7VBA9MeUDc/export?format=csv&gid=857912218"
 
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
 DEFAULT_BASELINE = {
     "health_score": 7,
     "sleep_hours": 6.5,
@@ -46,11 +50,59 @@ DEFAULT_BASELINE = {
     "task_deadline_days": 5,
 }
 
+# モデル定義（表示名, historyシート列名, グラフスタイル）
+MODEL_SPECS = [
+    (
+        "LightGBM",
+        "pred_LightGBM",
+        {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
+    ),
+    (
+        "ラッソ回帰 (Lasso)",
+        "pred_Lasso",
+        {"color": "#d62728", "marker": "s", "linestyle": "--"},
+    ),
+    (
+        "リッジ回帰 (Ridge)",
+        "pred_Ridge",
+        {"color": "#9467bd", "marker": "^", "linestyle": "-."},
+    ),
+    (
+        "ベイズ線形回帰 (BayesianRidge)",
+        "pred_BayesianRidge",
+        {"color": "#ff7f0e", "marker": "D", "linestyle": ":"},
+    ),
+]
+MODEL_NAMES = [spec[0] for spec in MODEL_SPECS]
+MODEL_PRED_COL = {spec[0]: spec[1] for spec in MODEL_SPECS}
+MODEL_STYLES = {spec[0]: spec[2] for spec in MODEL_SPECS}
+HISTORY_COLS = ["date", "actual_mood"] + [spec[1] for spec in MODEL_SPECS]
+
 st.set_page_config(
     page_title="大学生向け メンタル不調・気分予測AI",
     page_icon="🧠",
     layout="wide",
 )
+
+
+# ==============================================================================
+# 評価指標（MAE / RMSE / SMAPE）の計算関数
+# ==============================================================================
+def calc_metrics(y_true, y_pred):
+  y_true = np.array(y_true, dtype=float)
+  y_pred = np.array(y_pred, dtype=float)
+
+  mae = np.mean(np.abs(y_true - y_pred))
+  rmse = np.sqrt(np.mean((y_true - y_pred) ** 2))
+  denom = (np.abs(y_true) + np.abs(y_pred)) / 2.0
+  smape_terms = np.divide(
+      np.abs(y_true - y_pred),
+      denom,
+      out=np.zeros_like(denom, dtype=float),
+      where=denom != 0,
+  )
+  smape = np.mean(smape_terms) * 100.0
+  return round(float(mae), 3), round(float(rmse), 3), round(float(smape), 2)
 
 
 # ==============================================================================
@@ -98,7 +150,7 @@ def fetch_users_from_gas():
 def register_user_to_gas(anon_id: str, pass_hash: str, baseline: dict):
   if not GAS_WEBAPP_URL.startswith("http"):
     return "no_gas"
-  now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  now_str = datetime.datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S")
   payload = {
       "action": "register",
       "anon_id": anon_id,
@@ -130,6 +182,71 @@ def save_record_to_gas(record_dict: dict):
     return "no_gas", "GAS_WEBAPP_URL が未設定です。"
   try:
     payload = {"action": "add_record", "record": record_dict}
+    res = requests.post(GAS_WEBAPP_URL, json=payload, timeout=15)
+    data = res.json()
+    return data.get("status", "error"), str(data)
+  except Exception as e:
+    return "error", str(e)
+
+
+@st.cache_data(ttl=300)
+def fetch_history_from_gas(anon_id: str):
+  if not GAS_WEBAPP_URL.startswith("http"):
+    return pd.DataFrame(columns=HISTORY_COLS)
+  try:
+    res = requests.get(
+        GAS_WEBAPP_URL,
+        params={"action": "get_history", "user_id": anon_id},
+        timeout=15,
+    )
+    rows = res.json()
+    if not isinstance(rows, list) or len(rows) <= 1:
+      return pd.DataFrame(columns=HISTORY_COLS)
+    df_h = pd.DataFrame(rows[1:], columns=rows[0])
+    for col in HISTORY_COLS:
+      if col not in df_h.columns:
+        df_h[col] = np.nan
+    df_h = df_h[HISTORY_COLS].copy()
+    df_h["date"] = df_h["date"].astype(str).str.slice(0, 10)
+    for col in HISTORY_COLS[1:]:
+      df_h[col] = pd.to_numeric(df_h[col], errors="coerce")
+    df_h = df_h[df_h["date"].str.len() == 10]
+    df_h = df_h.sort_values("date").drop_duplicates(
+        subset=["date"], keep="last"
+    )
+    return df_h.reset_index(drop=True)
+  except Exception:
+    return pd.DataFrame(columns=HISTORY_COLS)
+
+
+def save_predictions_to_gas(anon_id: str, predictions_list: list):
+  if not GAS_WEBAPP_URL.startswith("http"):
+    return "no_gas"
+  try:
+    payload = {
+        "action": "save_predictions",
+        "user_id": anon_id,
+        "predictions": predictions_list,
+    }
+    res = requests.post(GAS_WEBAPP_URL, json=payload, timeout=15)
+    return res.json().get("status", "error")
+  except Exception:
+    return "error"
+
+
+def save_actual_to_gas(
+    anon_id: str, date_str: str, actual_mood: float, fallback_preds: dict
+):
+  if not GAS_WEBAPP_URL.startswith("http"):
+    return "no_gas", "GAS_WEBAPP_URL が未設定です。"
+  try:
+    payload = {
+        "action": "save_actual",
+        "user_id": anon_id,
+        "date": date_str,
+        "actual_mood": actual_mood,
+        "fallback_preds": fallback_preds,
+    }
     res = requests.post(GAS_WEBAPP_URL, json=payload, timeout=15)
     data = res.json()
     return data.get("status", "error"), str(data)
@@ -239,7 +356,9 @@ if st.session_state["anon_id"] is None:
 
   col_l, col_c, col_r = st.columns([1, 2.4, 1])
   with col_c:
-    tab_login, tab_reg = st.tabs(["🔑 ログイン", "📝 新規アカウント登録（初期設定）"])
+    tab_login, tab_reg = st.tabs(
+        ["🔑 ログイン", "📝 新規アカウント登録（初期設定）"]
+    )
 
     with tab_login:
       login_email = st.text_input("メールアドレス", key="login_email")
@@ -261,6 +380,7 @@ if st.session_state["anon_id"] is None:
             if aid in users_dict and users_dict[aid]["pass_hash"] == phash:
               st.session_state["anon_id"] = aid
               st.session_state["baseline"] = users_dict[aid]["baseline"]
+              st.session_state.pop("last_synced_preds_sig", None)
               st.rerun()
             else:
               st.error("メールアドレスまたはパスワードが正しくありません。")
@@ -301,6 +421,7 @@ if st.session_state["anon_id"] is None:
               st.success("✅ 登録が完了しました！")
               st.session_state["anon_id"] = aid
               st.session_state["baseline"] = reg_baseline
+              st.session_state.pop("last_synced_preds_sig", None)
               st.rerun()
             elif status == "exists":
               st.warning(
@@ -355,7 +476,7 @@ def load_and_train(current_anon_id: str):
           GAS_WEBAPP_URL, params={"action": "get_records"}, timeout=15
       )
       rows = res.json()
-      if len(rows) > 1:
+      if isinstance(rows, list) and len(rows) > 1:
         df_raw = pd.DataFrame(rows[1:], columns=rows[0])
     except Exception:
       pass
@@ -416,7 +537,7 @@ def load_and_train(current_anon_id: str):
   df["task_deadline_days"] = df["task_deadline_days"].replace(0, 999)
   df = df.fillna(0)
 
-  today_str = datetime.date.today().strftime("%Y-%m-%d")
+  today_str = datetime.datetime.now(JST).strftime("%Y-%m-%d")
   start_date = df["date"].min()
   end_date = min(df["date"].max(), today_str)
 
@@ -500,75 +621,16 @@ def load_and_train(current_anon_id: str):
   return models, scaler, valid_features, my_record_count
 
 
-current_user = st.session_state["anon_id"]
-user_baseline = st.session_state["baseline"]
-models, scaler, valid_features, my_record_count = load_and_train(current_user)
-
 # ==============================================================================
-# ヘッダー＆ページ切り替えUI
-# ==============================================================================
-top_col1, top_col2 = st.columns([4, 1])
-with top_col1:
-  st.title("🧠 メンタル不調・気分予報 AI（パーソナル比較版）")
-  st.caption(
-      f"ログインID: `{current_user}` ｜ あなたの蓄積データ数: **{my_record_count} 件**（あなたの記録を5倍重視してAIが学習中）"
-  )
-with top_col2:
-  st.write("")
-  if st.button("ログアウト", use_container_width=True):
-    st.session_state["anon_id"] = None
-    st.session_state["baseline"] = DEFAULT_BASELINE.copy()
-    st.rerun()
-
-page_mode = st.radio(
-    "表示する画面を選択してください：",
-    [
-        "📊 今後1週間の気分予報＆モデル比較",
-        "📝 今日のアンケート（体調・気分）を記録",
-        "⚙️ 初期設定（マイベースライン変更）",
-    ],
-    horizontal=True,
-)
-st.divider()
-
-# ==============================================================================
-# サイドバー（モデル選択と現在の初期設定サマリーのみに整理）
-# ==============================================================================
-st.sidebar.header("🤖 表示モデルの選択")
-selected_models = st.sidebar.multiselect(
-    "グラフに比較表示するモデルを選択",
-    options=list(models.keys()) if models else [],
-    default=list(models.keys()) if models else [],
-)
-
-st.sidebar.divider()
-st.sidebar.header("📌 現在の初期設定（基準値）")
-st.sidebar.markdown(
-    f"""
-- **平常時の体調**: {user_baseline['health_score']} / 10
-- **平均睡眠時間**: {user_baseline['sleep_hours']} 時間
-- **1日の食事回数**: {user_baseline['meal_count']} 回
-- **運動スコア**: {user_baseline['exercise_score']} / 10
-- **平均授業コマ数**: {user_baseline['class_count']} コマ
-- **平均バイト時間**: {user_baseline['work_hours']} 時間
-- **課題・仕事**: {'あり（未達成度 ' + str(user_baseline['task_unaccomplished_rate']) + '）' if user_baseline['has_task'] else 'なし'}
-"""
-)
-st.sidebar.caption(
-    "※基準値を変更したい場合は上の「⚙️ 初期設定」からいつでも更新できます。"
-)
-
-
-# ==============================================================================
-# 天気予報取得（タイムアウト対策・自動リトライ付き）
+# 天気予報取得（昨日分も含めて取得し、当日の前日気圧差も正確に算出）
 # ==============================================================================
 @st.cache_data(ttl=3600, show_spinner="天気予報データを取得中...")
-def _fetch_weather_forecast_cached():
+def _fetch_weather_forecast_cached(cache_date_key: str):
   forecast_url = (
       "https://api.open-meteo.com/v1/forecast?"
       "latitude=35.6895&longitude=139.6917&"
       "daily=surface_pressure_mean,temperature_2m_max,relative_humidity_2m_mean&"
-      "timezone=Asia%2FTokyo&forecast_days=8"
+      "timezone=Asia%2FTokyo&past_days=1&forecast_days=8"
   )
   last_err = None
   for _ in range(3):
@@ -590,40 +652,139 @@ def _fetch_weather_forecast_cached():
   raise last_err
 
 
-def get_weather_forecast():
+def get_weather_forecast(today_jst: datetime.date):
   try:
-    return _fetch_weather_forecast_cached()
+    return _fetch_weather_forecast_cached(today_jst.strftime("%Y-%m-%d"))
   except Exception:
     st.warning(
         "⚠️ 天気予報APIの応答が混み合っているため、標準的な気象データ（1013 hPa）で予測を表示しています。"
     )
-    today = datetime.date.today()
     dates = [
-        (today + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-        for i in range(8)
+        (today_jst + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+        for i in range(-1, 8)
     ]
     return pd.DataFrame({
         "date": dates,
-        "pressure": [1013.0] * 8,
-        "pressure_diff": [0.0] * 8,
-        "max_temp": [20.0] * 8,
-        "humidity": [50.0] * 8,
+        "pressure": [1013.0] * 9,
+        "pressure_diff": [0.0] * 9,
+        "max_temp": [20.0] * 9,
+        "humidity": [50.0] * 9,
     })
 
 
+def predict_for_day(
+    models, scaler, valid_features, baseline_dict, weather_row, day_offset
+):
+  base_deadline = int(baseline_dict.get("task_deadline_days", 5))
+  day_deadline = (
+      max(1, base_deadline - max(0, day_offset - 1))
+      if baseline_dict.get("has_task", 1) == 1
+      else 999
+  )
+  input_data = {
+      "health_score": baseline_dict["health_score"],
+      "sleep_hours": baseline_dict["sleep_hours"],
+      "meal_count": baseline_dict["meal_count"],
+      "exercise_score": baseline_dict["exercise_score"],
+      "class_count": baseline_dict["class_count"],
+      "work_hours": baseline_dict["work_hours"],
+      "has_task": baseline_dict["has_task"],
+      "task_unaccomplished_rate": baseline_dict["task_unaccomplished_rate"],
+      "task_deadline_days": day_deadline,
+      "pressure": float(weather_row["pressure"]),
+      "pressure_diff": float(weather_row["pressure_diff"]),
+      "max_temp": float(weather_row["max_temp"]),
+      "humidity": float(weather_row["humidity"]),
+  }
+  input_df = pd.DataFrame([input_data])[valid_features]
+  input_scaled = scaler.transform(input_df)
+
+  preds = {}
+  for name, (m, need_scale) in models.items():
+    X_in = input_scaled if need_scale else input_df
+    pred_val = np.clip(m.predict(X_in)[0], 0, 10)
+    preds[name] = round(float(pred_val), 1)
+  return preds
+
+
 # ==============================================================================
-# 画面1：1週間予報＆モデル比較（初期設定ベースライン＋天気予報で自動計算）
+# メイン初期化
 # ==============================================================================
-if page_mode == "📊 今後1週間の気分予報＆モデル比較":
+current_user = st.session_state["anon_id"]
+user_baseline = st.session_state["baseline"]
+today_jst = datetime.datetime.now(JST).date()
+today_str = today_jst.strftime("%Y-%m-%d")
+
+models, scaler, valid_features, my_record_count = load_and_train(current_user)
+
+# ==============================================================================
+# ヘッダー＆ページ切り替えUI
+# ==============================================================================
+top_col1, top_col2 = st.columns([4, 1])
+with top_col1:
+  st.title("🧠 メンタル不調・気分予報 AI（パーソナル比較版）")
+  st.caption(
+      f"ログインID: `{current_user}` ｜ あなたの蓄積データ数: **{my_record_count} 件**（あなたの記録を5倍重視してAIが学習中）"
+  )
+with top_col2:
+  st.write("")
+  if st.button("ログアウト", use_container_width=True):
+    st.session_state["anon_id"] = None
+    st.session_state["baseline"] = DEFAULT_BASELINE.copy()
+    st.session_state.pop("last_synced_preds_sig", None)
+    st.rerun()
+
+page_mode = st.radio(
+    "表示する画面を選択してください：",
+    [
+        "📊 今後1週間の気分予報＆過去1週間比較",
+        "📝 今日のアンケート（体調・気分）を記録",
+        "⚙️ 初期設定（マイベースライン変更）",
+    ],
+    horizontal=True,
+)
+st.divider()
+
+# ==============================================================================
+# サイドバー（モデル選択と現在の初期設定サマリー）
+# ==============================================================================
+st.sidebar.header("🤖 表示モデルの選択")
+selected_models = st.sidebar.multiselect(
+    "グラフに比較表示するモデルを選択",
+    options=MODEL_NAMES if models else [],
+    default=MODEL_NAMES if models else [],
+)
+
+st.sidebar.divider()
+st.sidebar.header("📌 現在の初期設定（基準値）")
+st.sidebar.markdown(
+    f"""
+- **平常時の体調**: {user_baseline['health_score']} / 10
+- **平均睡眠時間**: {user_baseline['sleep_hours']} 時間
+- **1日の食事回数**: {user_baseline['meal_count']} 回
+- **運動スコア**: {user_baseline['exercise_score']} / 10
+- **平均授業コマ数**: {user_baseline['class_count']} コマ
+- **平均バイト時間**: {user_baseline['work_hours']} 時間
+- **課題・仕事**: {'あり（未達成度 ' + str(user_baseline['task_unaccomplished_rate']) + '）' if user_baseline['has_task'] else 'なし'}
+"""
+)
+st.sidebar.caption(
+    "※基準値を変更したい場合は上の「⚙️ 初期設定」からいつでも更新できます。"
+)
+
+
+# ==============================================================================
+# 画面1：1週間予報 ＋ 過去1週間の予測 vs 実績比較
+# ==============================================================================
+if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
   if models is not None:
     if not selected_models:
       st.warning("⚠️ サイドバーから少なくとも1つのモデルを選択してください。")
       st.stop()
 
-    # 普段は保存済みの初期設定をそのまま使用。必要なときだけ一時シミュレーション可能
     active_baseline = user_baseline.copy()
     with st.expander(
-        "🔧 来週だけ予定が変わる場合の一時シミュレーション（初期設定は変更されません）",
+        "🔧 来週だけ予定が変わる場合の一時シミュレーション（初期設定や保存済み予測は変更されません）",
         expanded=False,
     ):
       use_temp_sim = st.checkbox(
@@ -632,76 +793,122 @@ if page_mode == "📊 今後1週間の気分予報＆モデル比較":
       if use_temp_sim:
         active_baseline = render_baseline_inputs("sim", user_baseline)
 
-    df_forecast = get_weather_forecast()
+    df_forecast = get_weather_forecast(today_jst)
+    df_today_w = df_forecast[df_forecast["date"] == today_str]
+    df_future_w = (
+        df_forecast[df_forecast["date"] > today_str]
+        .head(7)
+        .reset_index(drop=True)
+    )
 
     weekly_results = []
-    for i in range(1, 8):
-      target_date = df_forecast.loc[i, "date"]
-      w_pressure = df_forecast.loc[i, "pressure"]
-      w_p_diff = df_forecast.loc[i, "pressure_diff"]
-      w_temp = df_forecast.loc[i, "max_temp"]
-      w_humidity = df_forecast.loc[i, "humidity"]
+    history_sync_payload = []
 
-      base_deadline = int(active_baseline.get("task_deadline_days", 5))
-      day_deadline = (
-          max(1, base_deadline - (i - 1))
-          if active_baseline.get("has_task", 1) == 1
-          else 999
+    # 当日分の参考予測も未入力なら history 同期対象に含める（通常モード時のみ）
+    if not use_temp_sim and not df_today_w.empty:
+      t_preds = predict_for_day(
+          models,
+          scaler,
+          valid_features,
+          user_baseline,
+          df_today_w.iloc[0],
+          day_offset=0,
+      )
+      history_sync_payload.append({
+          "date": today_str,
+          "pred_LightGBM": t_preds["LightGBM"],
+          "pred_Lasso": t_preds["ラッソ回帰 (Lasso)"],
+          "pred_Ridge": t_preds["リッジ回帰 (Ridge)"],
+          "pred_BayesianRidge": t_preds["ベイズ線形回帰 (BayesianRidge)"],
+      })
+
+    def get_status_and_advice(score):
+      if score < 4.0:
+        return (
+            "⚠️ 不調注意",
+            "気圧変動や生活負荷により気分が沈みやすい日です。無理せず休息を優先してください。",
+        )
+      elif score < 6.0:
+        return (
+            "🟡 通常",
+            "平常運転のコンディションです。マイペースに過ごしましょう。",
+        )
+      else:
+        return (
+            "🟢 好調",
+            "非常に良好なコンディションの予測です！集中したいタスクを進めましょう。",
+        )
+
+    for idx, w_row in df_future_w.iterrows():
+      day_offset = idx + 1
+      target_date = w_row["date"]
+      day_preds = predict_for_day(
+          models,
+          scaler,
+          valid_features,
+          active_baseline,
+          w_row,
+          day_offset=day_offset,
       )
 
-      input_data = {
-          "health_score": active_baseline["health_score"],
-          "sleep_hours": active_baseline["sleep_hours"],
-          "meal_count": active_baseline["meal_count"],
-          "exercise_score": active_baseline["exercise_score"],
-          "class_count": active_baseline["class_count"],
-          "work_hours": active_baseline["work_hours"],
-          "has_task": active_baseline["has_task"],
-          "task_unaccomplished_rate": active_baseline["task_unaccomplished_rate"],
-          "task_deadline_days": day_deadline,
-          "pressure": w_pressure,
-          "pressure_diff": w_p_diff,
-          "max_temp": w_temp,
-          "humidity": w_humidity,
-      }
+      if not use_temp_sim:
+        history_sync_payload.append({
+            "date": target_date,
+            "pred_LightGBM": day_preds["LightGBM"],
+            "pred_Lasso": day_preds["ラッソ回帰 (Lasso)"],
+            "pred_Ridge": day_preds["リッジ回帰 (Ridge)"],
+            "pred_BayesianRidge": day_preds["ベイズ線形回帰 (BayesianRidge)"],
+        })
 
-      input_df = pd.DataFrame([input_data])[valid_features]
-      input_scaled = scaler.transform(input_df)
+      primary_score = day_preds[selected_models[0]]
+      status, advice = get_status_and_advice(primary_score)
 
       row_dict = {
           "日付": target_date,
-          "気圧(hPa)": w_pressure,
-          "前日気圧差(hPa)": w_p_diff,
-          "最高気温(℃)": w_temp,
-          "湿度(%)": w_humidity,
+          "気圧(hPa)": round(float(w_row["pressure"]), 1),
+          "前日気圧差(hPa)": round(float(w_row["pressure_diff"]), 1),
+          "最高気温(℃)": round(float(w_row["max_temp"]), 1),
+          "湿度(%)": round(float(w_row["humidity"]), 1),
+          "判定": status,
+          "アドバイス": advice,
       }
-
-      for name, (m, need_scale) in models.items():
-        X_in = input_scaled if need_scale else input_df
-        pred_val = np.clip(m.predict(X_in)[0], 0, 10)
-        row_dict[name] = round(float(pred_val), 1)
-
+      for name in MODEL_NAMES:
+        row_dict[name] = day_preds[name]
       weekly_results.append(row_dict)
+
+    # 通常モード時のみ、変更があれば history シートへ翌日〜7日後の予測値を自動保存
+    if not use_temp_sim and history_sync_payload:
+      sync_sig = (
+          current_user,
+          today_str,
+          json.dumps(history_sync_payload, sort_keys=True),
+      )
+      if st.session_state.get("last_synced_preds_sig") != sync_sig:
+        save_status = save_predictions_to_gas(
+            current_user, history_sync_payload
+        )
+        if save_status == "ok":
+          st.session_state["last_synced_preds_sig"] = sync_sig
+          fetch_history_from_gas.clear()
 
     df_res = pd.DataFrame(weekly_results)
     primary_model = selected_models[0]
 
-    def get_status(score):
-      if score < 4.0:
-        return "⚠️ 不調注意"
-      elif score < 6.0:
-        return "🟡 通常"
-      else:
-        return "🟢 好調"
-
+    # サマリー指標（明日）
     tomorrow_score = df_res.loc[0, primary_model]
     col1, col2, col3, col4 = st.columns(4)
     col1.metric(f"明日の予測 ({primary_model})", f"{tomorrow_score} / 10.0")
-    col2.metric("明日の前日気圧差(ΔP)", f"{df_res.loc[0, '前日気圧差(hPa)']} hPa")
+    col2.metric(
+        "明日の前日気圧差(ΔP)", f"{df_res.loc[0, '前日気圧差(hPa)']} hPa"
+    )
     col3.metric("明日の予測湿度", f"{df_res.loc[0, '湿度(%)']} %")
-    col4.metric("明日のコンディション", get_status(tomorrow_score))
+    col4.metric("明日のコンディション", df_res.loc[0, "判定"])
 
     st.divider()
+
+    # ==========================================================================
+    # ① 今後1週間の気分スコア & 気圧変化(ΔP) 推移グラフ
+    # ==========================================================================
     st.subheader("📈 今後1週間の気分スコア & 気圧変化(ΔP) 推移")
 
     zoom_y = st.checkbox(
@@ -711,19 +918,8 @@ if page_mode == "📊 今後1週間の気分予報＆モデル比較":
     fig, ax1 = plt.subplots(figsize=(10, 4.5))
     ax2 = ax1.twinx()
 
-    model_styles = {
-        "LightGBM": {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
-        "ラッソ回帰 (Lasso)": {"color": "#d62728", "marker": "s", "linestyle": "--"},
-        "リッジ回帰 (Ridge)": {"color": "#9467bd", "marker": "^", "linestyle": "-."},
-        "ベイズ線形回帰 (BayesianRidge)": {
-            "color": "#ff7f0e",
-            "marker": "D",
-            "linestyle": ":",
-        },
-    }
-
     for name in selected_models:
-      style = model_styles.get(name, {"marker": "o"})
+      style = MODEL_STYLES.get(name, {"marker": "o"})
       ax1.plot(
           df_res["日付"],
           df_res[name],
@@ -733,7 +929,6 @@ if page_mode == "📊 今後1週間の気分予報＆モデル比較":
       )
 
     ax1.set_ylabel("気分スコア", color="#1f77b4", fontsize=12)
-
     if zoom_y:
       y_min = df_res[selected_models].min().min()
       y_max = df_res[selected_models].max().max()
@@ -751,7 +946,9 @@ if page_mode == "📊 今後1週間の気分予報＆モデル比較":
         facecolor="white",
     )
 
-    colors = ["#ff7f0e" if x < -3 else "#2ca02c" for x in df_res["前日気圧差(hPa)"]]
+    colors = [
+        "#ff7f0e" if x < -3 else "#2ca02c" for x in df_res["前日気圧差(hPa)"]
+    ]
     ax2.bar(
         df_res["日付"],
         df_res["前日気圧差(hPa)"],
@@ -768,25 +965,209 @@ if page_mode == "📊 今後1週間の気分予報＆モデル比較":
     plt.title("1週間のメンタルバイオリズム予報（モデル比較）", fontsize=14, pad=35)
     fig.tight_layout()
     st.pyplot(fig)
+    plt.close(fig)
 
-    st.subheader("📊 モデル別 予測気分スコア比較表")
-    display_cols = ["日付", "前日気圧差(hPa)", "最高気温(℃)", "湿度(%)"] + selected_models
-    st.dataframe(df_res[display_cols], use_container_width=True, hide_index=True)
+    st.divider()
+
+    # ==========================================================================
+    # ② 過去1週間の予測 vs 実績（正解データ）推移グラフ（①のすぐ下に配置）
+    # ==========================================================================
+    st.subheader("📊 過去1週間の予測 vs 実績（正解データ）推移")
+    show_all_past_models = st.checkbox(
+        "他モデル（ラッソ回帰・リッジ回帰・ベイズ線形回帰）の予測線も過去グラフに重ねる",
+        value=False,
+    )
+
+    df_history = fetch_history_from_gas(current_user)
+    df_past_week = (
+        df_history[
+            (df_history["date"] <= today_str)
+            & (df_history["actual_mood"].notna())
+        ]
+        .tail(7)
+        .copy()
+    )
+
+    if df_past_week.empty:
+      st.info(
+          "まだ正解データが記録されていません。画面上部の「📝 今日のアンケート（体調・気分）を記録」から気分スコアを送信すると、1日目の点からグラフと精度評価が自動で蓄積・更新されます。"
+      )
+    else:
+      fig_past, ax_past = plt.subplots(figsize=(10, 4.2))
+      ax_past.plot(
+          df_past_week["date"],
+          df_past_week["actual_mood"],
+          marker="o",
+          color="#e377c2",
+          linewidth=3.0,
+          markersize=8,
+          label="実際の気分スコア（正解データ）",
+      )
+      ax_past.plot(
+          df_past_week["date"],
+          df_past_week["pred_LightGBM"],
+          marker="s",
+          linestyle="--",
+          color="#1f77b4",
+          linewidth=2.2,
+          label="LightGBM 予測",
+      )
+
+      if show_all_past_models:
+        sub_models = [
+            ("ラッソ回帰 (Lasso)", "pred_Lasso", "#d62728", "^"),
+            ("リッジ回帰 (Ridge)", "pred_Ridge", "#9467bd", "d"),
+            (
+                "ベイズ線形回帰 (BayesianRidge)",
+                "pred_BayesianRidge",
+                "#ff7f0e",
+                "x",
+            ),
+        ]
+        for m_name, p_col, c_code, mk in sub_models:
+          ax_past.plot(
+              df_past_week["date"],
+              df_past_week[p_col],
+              marker=mk,
+              linestyle=":",
+              color=c_code,
+              linewidth=1.8,
+              alpha=0.85,
+              label=f"{m_name} 予測",
+          )
+
+      ax_past.set_ylabel("気分スコア (0〜10)", fontsize=12)
+      ax_past.set_ylim(-0.5, 10.5)
+      ax_past.grid(True, linestyle="--", alpha=0.5)
+      ax_past.legend(
+          loc="lower center",
+          bbox_to_anchor=(0.5, 1.02),
+          ncol=3,
+          frameon=True,
+          facecolor="white",
+      )
+      plt.title(
+          "過去1週間の予測精度トラッキング（正解データ比較）",
+          fontsize=14,
+          pad=35,
+      )
+      fig_past.tight_layout()
+      st.pyplot(fig_past)
+      plt.close(fig_past)
+
+    # ==========================================================================
+    # ③ 過去1週間のモデル別 予測精度評価表（MAE / RMSE / SMAPE）
+    # ==========================================================================
+    st.subheader("🏆 モデル別 予測精度評価表（過去1週間：MAE / RMSE / SMAPE）")
+    st.caption(
+        "※ いずれの指標も数値が「0」に近いほど予測精度が高いことを示します（事前に予測が保存されていた日のみ集計）。"
+    )
+
+    eval_rows = []
+    for name in MODEL_NAMES:
+      p_col = MODEL_PRED_COL[name]
+      if not df_past_week.empty:
+        valid_pair = df_past_week[["actual_mood", p_col]].dropna()
+      else:
+        valid_pair = pd.DataFrame()
+
+      if len(valid_pair) > 0:
+        mae_val, rmse_val, smape_val = calc_metrics(
+            valid_pair["actual_mood"], valid_pair[p_col]
+        )
+        eval_rows.append({
+            "モデル名": name,
+            "評価日数 (日)": len(valid_pair),
+            "MAE (平均絶対誤差)": mae_val,
+            "RMSE (二乗平均平方根誤差)": rmse_val,
+            "SMAPE (対称平均絶対パーセント誤差 %)": smape_val,
+        })
+      else:
+        eval_rows.append({
+            "モデル名": name,
+            "評価日数 (日)": 0,
+            "MAE (平均絶対誤差)": None,
+            "RMSE (二乗平均平方根誤差)": None,
+            "SMAPE (対称平均絶対パーセント誤差 %)": None,
+        })
+
+    st.dataframe(
+        pd.DataFrame(eval_rows), use_container_width=True, hide_index=True
+    )
+
+    if not df_past_week.empty:
+      with st.expander("📋 過去1週間の日別 実績・予測スコア一覧を見る"):
+        display_past = df_past_week.rename(
+            columns={
+                "date": "日付",
+                "actual_mood": "実際の気分（正解）",
+                "pred_LightGBM": "LightGBM 予測",
+                "pred_Lasso": "ラッソ回帰 予測",
+                "pred_Ridge": "リッジ回帰 予測",
+                "pred_BayesianRidge": "ベイズ線形回帰 予測",
+            }
+        )
+        st.dataframe(display_past, use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # ==========================================================================
+    # ④ 今後1週間のモデル別 予測気分スコア比較表
+    # ==========================================================================
+    st.subheader("📊 モデル別 予測気分スコア比較表（今後1週間）")
+    display_cols = [
+        "日付",
+        "前日気圧差(hPa)",
+        "最高気温(℃)",
+        "湿度(%)",
+    ] + selected_models
+    st.dataframe(
+        df_res[display_cols], use_container_width=True, hide_index=True
+    )
+
+    st.divider()
+
+    # ==========================================================================
+    # ⑤ 日別詳細アドバイス一覧
+    # ==========================================================================
+    st.subheader("📅 日別アドバイス一覧")
+    for _, row in df_res.iterrows():
+      with st.expander(
+          f"📅 {row['日付']} | {primary_model}予測: {row[primary_model]} ({row['判定']})"
+      ):
+        st.write(
+            f"・**気象条件**: 気圧 {row['気圧(hPa)']} hPa (前日比:"
+            f" {row['前日気圧差(hPa)']} hPa) / 最高気温 {row['最高気温(℃)']} ℃"
+            f" / 湿度 {row['湿度(%)']} %"
+        )
+        st.write(f"・**アドバイス**: {row['アドバイス']}")
+
 
 # ==============================================================================
-# 画面2：今日のアンケート記録フォーム（スプレッドシートへ直接保存）
+# 画面2：今日のアンケート記録フォーム（AI再学習 ＋ 過去比較用正解データを同時保存）
 # ==============================================================================
 elif page_mode == "📝 今日のアンケート（体調・気分）を記録":
-  st.subheader("📝 今日の実際の体調・気分アンケート")
+  st.subheader("📝 今日の実際の体調・気分アンケート（正解データ記録）")
   st.info(
-      "入力した内容はあなたの匿名IDに紐づいて Google スプレッドシートへ保存され、AIモデルが即座に再学習を行います。"
+      "入力した内容はスプレッドシートへ保存され、①AIモデルの即座の再学習、②「過去1週間の予測 vs 実績」グラフおよび精度評価の更新に自動で反映されます。"
   )
 
   with st.form("daily_record_form"):
+    rec_date = st.date_input(
+        "記録日（過去日の入力も可能・未来日は選択不可）",
+        value=today_jst,
+        max_value=today_jst,
+    )
+    st.divider()
+
     r_col1, r_col2 = st.columns(2)
     with r_col1:
       rec_mood = st.slider(
-          "★ 今日の【実際の気分スコア】 (0:最悪 〜 10:最高)", 0, 10, 7
+          "★ 今日の【実際の気分スコア（正解データ）】 (0:最悪 〜 10:最高)",
+          0.0,
+          10.0,
+          7.0,
+          step=0.5,
       )
       rec_health = st.slider(
           "今日の体調スコア (0:絶不調 〜 10:絶好調)",
@@ -839,16 +1220,22 @@ elif page_mode == "📝 今日のアンケート（体調・気分）を記録":
       )
 
     submitted = st.form_submit_button(
-        "💾 スプレッドシートに記録してAIを再学習させる",
+        "💾 記録を保存してAIを再学習＆過去グラフを更新する",
         type="primary",
         use_container_width=True,
     )
 
     if submitted:
-      with st.spinner("スプレッドシートへ保存＆AIモデルを再学習中..."):
-        now_ts = datetime.datetime.now().strftime("%Y/%m/%d %H:%M:%S")
+      with st.spinner(
+          "スプレッドシートへ保存・正解データ登録・AI再学習を実行中..."
+      ):
+        now_time_str = datetime.datetime.now(JST).strftime("%H:%M:%S")
+        rec_date_str = rec_date.strftime("%Y-%m-%d")
+        rec_ts = f"{rec_date.strftime('%Y/%m/%d')} {now_time_str}"
+
+        # 1. AI学習用メインシートへ全項目を保存
         record_payload = {
-            "timestamp": now_ts,
+            "timestamp": rec_ts,
             "user_id": current_user,
             "meal_count": rec_meal,
             "sleep_hours": rec_sleep,
@@ -861,16 +1248,45 @@ elif page_mode == "📝 今日のアンケート（体調・気分）を記録":
             "task_unaccomplished_rate": rec_task_rate if rec_has_task else 0,
             "task_deadline_days": rec_deadline if rec_has_task else 999,
         }
-        status, detail = save_record_to_gas(record_payload)
-        if status == "ok":
+        status_rec, detail_rec = save_record_to_gas(record_payload)
+
+        # 2. 過去比較用 history シートへ正解データを保存
+        # （当日かつ事前予測が未保存の場合のみ、当日の参考予測をフォールバックとして渡す）
+        fallback_preds = {}
+        if rec_date == today_jst and models is not None:
+          df_f = get_weather_forecast(today_jst)
+          df_t = df_f[df_f["date"] == today_str]
+          if not df_t.empty:
+            t_preds = predict_for_day(
+                models,
+                scaler,
+                valid_features,
+                user_baseline,
+                df_t.iloc[0],
+                day_offset=0,
+            )
+            fallback_preds = {
+                "pred_LightGBM": t_preds["LightGBM"],
+                "pred_Lasso": t_preds["ラッソ回帰 (Lasso)"],
+                "pred_Ridge": t_preds["リッジ回帰 (Ridge)"],
+                "pred_BayesianRidge": t_preds["ベイズ線形回帰 (BayesianRidge)"],
+            }
+
+        status_hist, detail_hist = save_actual_to_gas(
+            current_user, rec_date_str, float(rec_mood), fallback_preds
+        )
+
+        if status_rec == "ok" and status_hist == "ok":
           st.cache_data.clear()
+          st.session_state.pop("last_synced_preds_sig", None)
           st.success(
-              "✅ スプレッドシートへ記録し、あなたの最新データを含めてAIを再学習しました！「📊 今後1週間の気分予報＆モデル比較」に切り替えると更新されたグラフが見られます。"
+              f"✅ {rec_date_str} のアンケートと正解データ（気分スコア: {rec_mood}）を保存し、AIを再学習しました！「📊 今後1週間の気分予報＆過去1週間比較」に切り替えると更新されたグラフが見られます。"
           )
         else:
           st.error(
-              f"❌ 保存に失敗しました（詳細: {detail}）。GASのURLやシート設定を確認してください。"
+              f"❌ 保存処理でエラーが発生しました（記録: {detail_rec} / 履歴: {detail_hist}）。GASが最新バージョンで再デプロイされているか確認してください。"
           )
+
 
 # ==============================================================================
 # 画面3：初期設定（マイベースライン）の変更画面
@@ -890,8 +1306,9 @@ else:
       st.session_state["baseline"] = updated_baseline
       status = update_baseline_to_gas(current_user, updated_baseline)
       if status == "ok":
+        st.session_state.pop("last_synced_preds_sig", None)
         st.success(
-            "✅ 初期設定を保存しました！「📊 今後1週間の気分予報＆モデル比較」に切り替えると新しい基準で予測が表示されます。"
+            "✅ 初期設定を保存しました！「📊 今後1週間の気分予報＆過去1週間比較」に切り替えると新しい基準で予測が表示されます。"
         )
       elif status == "no_gas":
         st.warning(
