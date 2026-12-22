@@ -27,7 +27,7 @@ plt.rcParams["axes.unicode_minus"] = False
 # ★ ここに Google Apps Script (GAS) のウェブアプリURLを貼り付けてください
 # （Streamlit Cloud の Secrets に GAS_WEBAPP_URL を設定している場合はそちらが優先されます）
 # ==============================================================================
-DEFAULT_GAS_URL = "ここにGASのURLを貼り付ける"
+DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbwU8eS31ocrvBX-C5vbK-CsFRqJVLpYYySTWiQpLvs4VJ4cMmT79bTzUJraglKWT48/exec"
 
 try:
   GAS_WEBAPP_URL = st.secrets.get("GAS_WEBAPP_URL", DEFAULT_GAS_URL)
