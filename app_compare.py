@@ -27,7 +27,7 @@ plt.rcParams["axes.unicode_minus"] = False
 # ★ ここに Google Apps Script (GAS) のウェブアプリURLを貼り付けてください
 # （Streamlit Cloud の Secrets に GAS_WEBAPP_URL を設定している場合はそちらが優先されます）
 # ==============================================================================
-DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbwU8eS31ocrvBX-C5vbK-CsFRqJVLpYYySTWiQpLvs4VJ4cMmT79bTzUJraglKWT48/exec"
+DEFAULT_GAS_URL = "ここにGASのURLを貼り付ける"
 
 try:
   GAS_WEBAPP_URL = st.secrets.get("GAS_WEBAPP_URL", DEFAULT_GAS_URL)
@@ -50,33 +50,38 @@ DEFAULT_BASELINE = {
     "task_deadline_days": 5,
 }
 
-# モデル定義（表示名, historyシート列名, グラフスタイル）
+# モデル定義（表示名, 短縮名, historyシート列名, グラフスタイル）
 MODEL_SPECS = [
     (
         "LightGBM",
+        "LightGBM",
         "pred_LightGBM",
-        {"color": "#1f77b4", "marker": "o", "linestyle": "-"},
+        {"color": "#1f77b4", "marker": "o", "linestyle": "-", "markersize": 8},
     ),
     (
         "ラッソ回帰 (Lasso)",
+        "Lasso",
         "pred_Lasso",
-        {"color": "#d62728", "marker": "s", "linestyle": "--"},
+        {"color": "#d62728", "marker": "s", "linestyle": "--", "markersize": 7},
     ),
     (
         "リッジ回帰 (Ridge)",
+        "Ridge",
         "pred_Ridge",
-        {"color": "#9467bd", "marker": "^", "linestyle": "-."},
+        {"color": "#9467bd", "marker": "^", "linestyle": "-.", "markersize": 7},
     ),
     (
         "ベイズ線形回帰 (BayesianRidge)",
+        "Bayesian\nRidge",
         "pred_BayesianRidge",
-        {"color": "#ff7f0e", "marker": "D", "linestyle": ":"},
+        {"color": "#ff7f0e", "marker": "D", "linestyle": ":", "markersize": 6},
     ),
 ]
 MODEL_NAMES = [spec[0] for spec in MODEL_SPECS]
-MODEL_PRED_COL = {spec[0]: spec[1] for spec in MODEL_SPECS}
-MODEL_STYLES = {spec[0]: spec[2] for spec in MODEL_SPECS}
-HISTORY_COLS = ["date", "actual_mood"] + [spec[1] for spec in MODEL_SPECS]
+MODEL_SHORT_NAMES = {spec[0]: spec[1] for spec in MODEL_SPECS}
+MODEL_PRED_COL = {spec[0]: spec[2] for spec in MODEL_SPECS}
+MODEL_STYLES = {spec[0]: spec[3] for spec in MODEL_SPECS}
+HISTORY_COLS = ["date", "actual_mood"] + [spec[2] for spec in MODEL_SPECS]
 
 st.set_page_config(
     page_title="大学生向け メンタル不調・気分予測AI",
@@ -746,11 +751,11 @@ page_mode = st.radio(
 st.divider()
 
 # ==============================================================================
-# サイドバー（モデル選択と現在の初期設定サマリー）
+# サイドバー（今後1週間予報のモデル選択と初期設定サマリー）
 # ==============================================================================
-st.sidebar.header("🤖 表示モデルの選択")
+st.sidebar.header("🤖 今後1週間予報のモデル選択")
 selected_models = st.sidebar.multiselect(
-    "グラフに比較表示するモデルを選択",
+    "今後1週間の予測グラフに比較表示するモデルを選択",
     options=MODEL_NAMES if models else [],
     default=MODEL_NAMES if models else [],
 )
@@ -804,7 +809,6 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
     weekly_results = []
     history_sync_payload = []
 
-    # 当日分の参考予測も未入力なら history 同期対象に含める（通常モード時のみ）
     if not use_temp_sim and not df_today_w.empty:
       t_preds = predict_for_day(
           models,
@@ -876,7 +880,6 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
         row_dict[name] = day_preds[name]
       weekly_results.append(row_dict)
 
-    # 通常モード時のみ、変更があれば history シートへ翌日〜7日後の予測値を自動保存
     if not use_temp_sim and history_sync_payload:
       sync_sig = (
           current_user,
@@ -912,10 +915,12 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
     st.subheader("📈 今後1週間の気分スコア & 気圧変化(ΔP) 推移")
 
     zoom_y = st.checkbox(
-        "🔍 縦軸（気分スコア）を拡大してモデル間の差を強調する", value=True
+        "🔍 縦軸（気分スコア）を拡大してモデル間の差を強調する",
+        value=True,
+        key="zoom_future_y",
     )
 
-    fig, ax1 = plt.subplots(figsize=(10, 4.5))
+    fig, ax1 = plt.subplots(figsize=(10, 4.8))
     ax2 = ax1.twinx()
 
     for name in selected_models:
@@ -938,13 +943,6 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
       ax1.set_ylim(-0.5, 10.5)
 
     ax1.grid(True, linestyle="--", alpha=0.5)
-    ax1.legend(
-        loc="lower center",
-        bbox_to_anchor=(0.5, 1.02),
-        ncol=len(selected_models),
-        frameon=True,
-        facecolor="white",
-    )
 
     colors = [
         "#ff7f0e" if x < -3 else "#2ca02c" for x in df_res["前日気圧差(hPa)"]
@@ -962,7 +960,19 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
     ax1.set_zorder(ax2.get_zorder() + 1)
     ax1.patch.set_visible(False)
 
-    plt.title("1週間のメンタルバイオリズム予報（モデル比較）", fontsize=14, pad=35)
+    ax1.set_title("1週間のメンタルバイオリズム予報（モデル比較）", fontsize=14, pad=14)
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(
+        handles1 + handles2,
+        labels1 + labels2,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.15),
+        ncol=min(3, len(labels1) + len(labels2)),
+        frameon=True,
+        facecolor="white",
+    )
+
     fig.tight_layout()
     st.pyplot(fig)
     plt.close(fig)
@@ -970,12 +980,24 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
     st.divider()
 
     # ==========================================================================
-    # ② 過去1週間の予測 vs 実績（正解データ）推移グラフ（①のすぐ下に配置）
+    # ② 過去1週間の予測 vs 実績（正解データ）推移グラフ
+    #    ・モデル別選択（1モデル単体比較〜全モデル比較まで自由に変更可）
+    #    ・縦軸拡大チェックボックス付き
+    #    ・凡例をグラフ下側配置にしてタイトルとの重なりを完全解消
     # ==========================================================================
     st.subheader("📊 過去1週間の予測 vs 実績（正解データ）推移")
-    show_all_past_models = st.checkbox(
-        "他モデル（ラッソ回帰・リッジ回帰・ベイズ線形回帰）の予測線も過去グラフに重ねる",
-        value=False,
+
+    past_selected_models = st.multiselect(
+        "正解データと比較するモデルを選択（1つだけ選ぶと「特定モデル vs 正解データ」の単体比較ができます）",
+        options=MODEL_NAMES,
+        default=MODEL_NAMES,
+        key="past_selected_models",
+    )
+
+    zoom_past_y = st.checkbox(
+        "🔍 縦軸（気分スコア）を拡大してモデル間の差を強調する",
+        value=True,
+        key="zoom_past_y",
     )
 
     df_history = fetch_history_from_gas(current_user)
@@ -993,70 +1015,81 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
           "まだ正解データが記録されていません。画面上部の「📝 今日のアンケート（体調・気分）を記録」から気分スコアを送信すると、1日目の点からグラフと精度評価が自動で蓄積・更新されます。"
       )
     else:
-      fig_past, ax_past = plt.subplots(figsize=(10, 4.2))
+      fig_past, ax_past = plt.subplots(figsize=(10, 4.8))
+
+      # 正解データ（実際の気分スコア）は常に表示
       ax_past.plot(
           df_past_week["date"],
           df_past_week["actual_mood"],
           marker="o",
           color="#e377c2",
           linewidth=3.0,
-          markersize=8,
+          markersize=9,
+          zorder=10,
           label="実際の気分スコア（正解データ）",
       )
-      ax_past.plot(
-          df_past_week["date"],
-          df_past_week["pred_LightGBM"],
-          marker="s",
-          linestyle="--",
-          color="#1f77b4",
-          linewidth=2.2,
-          label="LightGBM 予測",
-      )
 
-      if show_all_past_models:
-        sub_models = [
-            ("ラッソ回帰 (Lasso)", "pred_Lasso", "#d62728", "^"),
-            ("リッジ回帰 (Ridge)", "pred_Ridge", "#9467bd", "d"),
-            (
-                "ベイズ線形回帰 (BayesianRidge)",
-                "pred_BayesianRidge",
-                "#ff7f0e",
-                "x",
-            ),
-        ]
-        for m_name, p_col, c_code, mk in sub_models:
-          ax_past.plot(
-              df_past_week["date"],
-              df_past_week[p_col],
-              marker=mk,
-              linestyle=":",
-              color=c_code,
-              linewidth=1.8,
-              alpha=0.85,
-              label=f"{m_name} 予測",
-          )
+      # 選択されたモデルだけを重ね描き
+      for idx_m, m_name in enumerate(past_selected_models):
+        p_col = MODEL_PRED_COL[m_name]
+        style = MODEL_STYLES[m_name].copy()
+        ax_past.plot(
+            df_past_week["date"],
+            df_past_week[p_col],
+            linewidth=2.2,
+            alpha=0.9,
+            zorder=5 + idx_m,
+            label=f"{m_name} 予測",
+            **style,
+        )
 
       ax_past.set_ylabel("気分スコア (0〜10)", fontsize=12)
-      ax_past.set_ylim(-0.5, 10.5)
+
+      # 縦軸の拡大・全体切り替え
+      if zoom_past_y:
+        ylim_cols = ["actual_mood"] + [
+            MODEL_PRED_COL[m] for m in past_selected_models
+        ]
+        vals = df_past_week[ylim_cols].to_numpy(dtype=float).flatten()
+        vals = vals[~np.isnan(vals)]
+        if len(vals) > 0:
+          y_min = float(np.min(vals))
+          y_max = float(np.max(vals))
+          margin = max(0.3, (y_max - y_min) * 0.3)
+          ax_past.set_ylim(max(0.0, y_min - margin), min(10.2, y_max + margin))
+        else:
+          ax_past.set_ylim(-0.5, 10.5)
+      else:
+        ax_past.set_ylim(-0.5, 10.5)
+
       ax_past.grid(True, linestyle="--", alpha=0.5)
+      ax_past.set_title(
+          "過去1週間の予測精度トラッキング（正解データ比較）",
+          fontsize=14,
+          pad=14,
+      )
+
+      # タイトルと絶対に被らないよう、凡例はグラフ下側の枠外に配置
+      total_legend_items = 1 + len(past_selected_models)
       ax_past.legend(
-          loc="lower center",
-          bbox_to_anchor=(0.5, 1.02),
-          ncol=3,
+          loc="upper center",
+          bbox_to_anchor=(0.5, -0.15),
+          ncol=min(3, total_legend_items),
           frameon=True,
           facecolor="white",
       )
-      plt.title(
-          "過去1週間の予測精度トラッキング（正解データ比較）",
-          fontsize=14,
-          pad=35,
-      )
+
       fig_past.tight_layout()
       st.pyplot(fig_past)
       plt.close(fig_past)
 
+      if not past_selected_models:
+        st.caption(
+            "※ 現在は「実際の気分スコア（正解データ）」のみ表示しています。上の選択欄から比較したいモデルを追加してください。"
+        )
+
     # ==========================================================================
-    # ③ 過去1週間のモデル別 予測精度評価表（MAE / RMSE / SMAPE）
+    # ③ 過去1週間のモデル別 予測精度評価表 ＋ 評価方法ごとの比較グラフ
     # ==========================================================================
     st.subheader("🏆 モデル別 予測精度評価表（過去1週間：MAE / RMSE / SMAPE）")
     st.caption(
@@ -1091,9 +1124,76 @@ if page_mode == "📊 今後1週間の気分予報＆過去1週間比較":
             "SMAPE (対称平均絶対パーセント誤差 %)": None,
         })
 
-    st.dataframe(
-        pd.DataFrame(eval_rows), use_container_width=True, hide_index=True
+    df_eval = pd.DataFrame(eval_rows)
+    st.dataframe(df_eval, use_container_width=True, hide_index=True)
+
+    # 評価方法ごと（MAE / RMSE / SMAPE）のモデル比較グラフ
+    has_eval_data = (
+        not df_eval.empty
+        and df_eval["MAE (平均絶対誤差)"].notna().any()
     )
+    if has_eval_data:
+      st.markdown("##### 📊 評価方法別 モデル精度比較グラフ（棒が低いほど高精度）")
+      metric_configs = [
+          (
+              "MAE (平均絶対誤差)",
+              "MAE（平均絶対誤差）",
+              "誤差（スコア）",
+              "{:.3f}",
+          ),
+          (
+              "RMSE (二乗平均平方根誤差)",
+              "RMSE（二乗平均平方根誤差）",
+              "誤差（スコア）",
+              "{:.3f}",
+          ),
+          (
+              "SMAPE (対称平均絶対パーセント誤差 %)",
+              "SMAPE（対称平均絶対パーセント誤差）",
+              "誤差率 (%)",
+              "{:.2f}%",
+          ),
+      ]
+
+      fig_eval, axes_eval = plt.subplots(1, 3, figsize=(13, 4.2))
+      short_labels = [MODEL_SHORT_NAMES[m] for m in df_eval["モデル名"]]
+      bar_colors = [MODEL_STYLES[m]["color"] for m in df_eval["モデル名"]]
+
+      for ax_e, (col_name, title_txt, ylabel_txt, fmt_str) in zip(
+          axes_eval, metric_configs
+      ):
+        vals = df_eval[col_name].fillna(0.0).to_numpy(dtype=float)
+        bars = ax_e.bar(
+            short_labels,
+            vals,
+            color=bar_colors,
+            alpha=0.85,
+            width=0.58,
+            edgecolor="#333333",
+            linewidth=0.7,
+        )
+        max_v = float(np.max(vals)) if len(vals) > 0 else 1.0
+        upper_lim = max_v * 1.25 if max_v > 0 else 1.0
+        ax_e.set_ylim(0, upper_lim)
+        ax_e.set_title(title_txt, fontsize=11.5, pad=10)
+        ax_e.set_ylabel(ylabel_txt, fontsize=10)
+        ax_e.grid(axis="y", linestyle="--", alpha=0.5)
+        ax_e.tick_params(axis="x", labelsize=9.5)
+
+        for bar, val in zip(bars, vals):
+          ax_e.text(
+              bar.get_x() + bar.get_width() / 2.0,
+              val + upper_lim * 0.03,
+              fmt_str.format(val),
+              ha="center",
+              va="bottom",
+              fontsize=9.5,
+              fontweight="bold",
+          )
+
+      fig_eval.tight_layout()
+      st.pyplot(fig_eval)
+      plt.close(fig_eval)
 
     if not df_past_week.empty:
       with st.expander("📋 過去1週間の日別 実績・予測スコア一覧を見る"):
@@ -1233,7 +1333,6 @@ elif page_mode == "📝 今日のアンケート（体調・気分）を記録":
         rec_date_str = rec_date.strftime("%Y-%m-%d")
         rec_ts = f"{rec_date.strftime('%Y/%m/%d')} {now_time_str}"
 
-        # 1. AI学習用メインシートへ全項目を保存
         record_payload = {
             "timestamp": rec_ts,
             "user_id": current_user,
@@ -1250,8 +1349,6 @@ elif page_mode == "📝 今日のアンケート（体調・気分）を記録":
         }
         status_rec, detail_rec = save_record_to_gas(record_payload)
 
-        # 2. 過去比較用 history シートへ正解データを保存
-        # （当日かつ事前予測が未保存の場合のみ、当日の参考予測をフォールバックとして渡す）
         fallback_preds = {}
         if rec_date == today_jst and models is not None:
           df_f = get_weather_forecast(today_jst)
